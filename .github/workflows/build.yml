@@ -1,0 +1,171 @@
+name: Build MapsOLED APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Restore Signing Keystore
+        uses: actions/cache@v4
+        with:
+          path: .keystore
+          key: mapsoled-keystore-v1
+
+      - name: Compile & Sign Vector LSPosed APK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)"
+          PLAT="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)"
+          echo "Using build-tools=$BT | platform=$PLAT"
+
+          mkdir -p build/res/values build/assets build/classes build/dex build/stubs .keystore
+
+          cat << 'EOF' > build/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="dev.s22.mapsoled"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
+              <application android:label="Maps OLED">
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposeddescription" android:value="Pitch-black OLED theme, Power-Saving OLED Navigation, and Auto-GPS IPC for Google Maps" />
+                  <meta-data android:name="xposedminversion" android:value="82" />
+                  <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > build/res/values/arrays.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string-array name="xposed_scope">
+                  <item>com.google.android.apps.maps</item>
+              </string-array>
+          </resources>
+          EOF
+
+          echo "dev.s22.mapsoled.MapsOledHook" > build/assets/xposed_init
+
+          API_JAR="build/api-82.jar"
+          for URL in \
+            "https://api.xposed.info/de/robv/android/xposed/api/82/api-82.jar" \
+            "https://artifactory.appodeal.com/appodeal-public/de/robv/android/xposed/api/82/api-82.jar" \
+            "https://maven.aliyun.com/repository/jcenter/de/robv/android/xposed/api/82/api-82.jar"; do
+            if curl -fsSL --connect-timeout 10 "$URL" -o "$API_JAR" && jar tf "$API_JAR" 2>/dev/null | grep -q "IXposedHookLoadPackage"; then
+              echo "Fetched Xposed API from $URL"
+              break
+            fi
+            rm -f "$API_JAR"
+          done
+
+          if [ ! -f "$API_JAR" ]; then
+            echo "Mirrors unavailable; generating compileOnly Xposed API 82 stubs"
+            mkdir -p build/stubs/src/de/robv/android/xposed/callbacks build/stubs/cls
+            cat << 'EOF' > build/stubs/src/de/robv/android/xposed/callbacks/XCallback.java
+          package de.robv.android.xposed.callbacks;
+          public abstract class XCallback {
+              public static abstract class Param {
+                  public final Object[] callbacks = null;
+              }
+          }
+          EOF
+            cat << 'EOF' > build/stubs/src/de/robv/android/xposed/callbacks/XC_LoadPackage.java
+          package de.robv.android.xposed.callbacks;
+          public abstract class XC_LoadPackage extends XCallback {
+              public static final class LoadPackageParam extends XCallback.Param {
+                  public String packageName;
+                  public String processName;
+                  public ClassLoader classLoader;
+              }
+          }
+          EOF
+            cat << 'EOF' > build/stubs/src/de/robv/android/xposed/IXposedHookLoadPackage.java
+          package de.robv.android.xposed;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+          public interface IXposedHookLoadPackage {
+              void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable;
+          }
+          EOF
+            cat << 'EOF' > build/stubs/src/de/robv/android/xposed/XC_MethodHook.java
+          package de.robv.android.xposed;
+          import de.robv.android.xposed.callbacks.XCallback;
+          public abstract class XC_MethodHook extends XCallback {
+              public static final class MethodHookParam extends XCallback.Param {
+                  public Object thisObject;
+                  public Object[] args;
+                  public Object getResult() { return null; }
+                  public void setResult(Object result) {}
+              }
+              public class Unhook {}
+              protected void beforeHookedMethod(MethodHookParam param) throws Throwable {}
+              protected void afterHookedMethod(MethodHookParam param) throws Throwable {}
+          }
+          EOF
+            cat << 'EOF' > build/stubs/src/de/robv/android/xposed/XposedBridge.java
+          package de.robv.android.xposed;
+          import java.util.Set;
+          public final class XposedBridge {
+              public static void log(String text) {}
+              public static void log(Throwable t) {}
+              public static Set<XC_MethodHook.Unhook> hookAllMethods(Class<?> hookClass, String methodName, XC_MethodHook callback) { return null; }
+              public static Set<XC_MethodHook.Unhook> hookAllConstructors(Class<?> hookClass, XC_MethodHook callback) { return null; }
+          }
+          EOF
+            cat << 'EOF' > build/stubs/src/de/robv/android/xposed/XposedHelpers.java
+          package de.robv.android.xposed;
+          public final class XposedHelpers {
+              public static XC_MethodHook.Unhook findAndHookMethod(Class<?> clazz, String methodName, Object... parameterTypesAndCallback) { return null; }
+              public static XC_MethodHook.Unhook findAndHookConstructor(Class<?> clazz, Object... parameterTypesAndCallback) { return null; }
+              public static Class<?> findClassIfExists(String className, ClassLoader classLoader) { return null; }
+          }
+          EOF
+            javac --release 11 -d build/stubs/cls $(find build/stubs/src -name '*.java')
+            jar cf "$API_JAR" -C build/stubs/cls .
+          fi
+
+          "$BT/aapt2" compile -o build/res.zip --dir build/res
+          "$BT/aapt2" link -o build/unsigned.apk \
+            -I "$PLAT/android.jar" \
+            --manifest build/AndroidManifest.xml \
+            -A build/assets \
+            build/res.zip
+          unzip -l build/unsigned.apk | grep -q "assets/xposed_init"
+
+          javac --release 11 -cp "$PLAT/android.jar:$API_JAR" -d build/classes MapsOledHook.java
+          "$BT/d8" --release --min-api 31 \
+            --lib "$PLAT/android.jar" \
+            --classpath "$API_JAR" \
+            --output build/dex \
+            $(find build/classes -name '*.class')
+
+          (cd build/dex && zip -q ../unsigned.apk classes.dex)
+          "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+
+          if [ ! -f .keystore/release.jks ]; then
+            keytool -genkeypair -noprompt -keystore .keystore/release.jks -alias mapsoled \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass mapsoled123 -keypass mapsoled123 \
+              -dname "CN=MapsOLED,O=S22,C=IN"
+          fi
+
+          "$BT/apksigner" sign \
+            --ks .keystore/release.jks --ks-pass pass:mapsoled123 --ks-key-alias mapsoled \
+            --out MapsOLED-v1.0.apk build/aligned.apk
+          "$BT/apksigner" verify --verbose MapsOLED-v1.0.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapsOLED-APK
+          path: MapsOLED-v1.0.apk
