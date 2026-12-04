@@ -35,12 +35,12 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="dev.s22.mapsoled"
-              android:versionCode="1"
-              android:versionName="1.0">
+              android:versionCode="3"
+              android:versionName="2.0">
               <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
               <application android:label="Maps OLED">
                   <meta-data android:name="xposedmodule" android:value="true" />
-                  <meta-data android:name="xposeddescription" android:value="Pitch-black OLED theme, Power-Saving OLED Navigation, and Auto-GPS IPC for Google Maps" />
+                  <meta-data android:name="xposeddescription" android:value="True OLED dark theme and native MinMode navigation launcher for Google Maps" />
                   <meta-data android:name="xposedminversion" android:value="82" />
                   <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
               </application>
@@ -162,10 +162,10 @@ jobs:
 
           "$BT/apksigner" sign \
             --ks .keystore/release.jks --ks-pass pass:mapsoled123 --ks-key-alias mapsoled \
-            --out MapsOLED-v1.0.apk build/aligned.apk
-          "$BT/apksigner" verify --verbose MapsOLED-v1.0.apk
+            --out MapsOLED-v2.0.apk build/aligned.apk
+          "$BT/apksigner" verify --verbose MapsOLED-v2.0.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: MapsOLED-APK
-          path: MapsOLED-v1.0.apk
+          path: MapsOLED-v2.0.apk
