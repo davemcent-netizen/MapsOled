@@ -78,7 +78,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public final class MapsOledHook implements IXposedHookLoadPackage {
 
-    private static final String VERSION  = "v1.2";
+    private static final String VERSION  = "v1.3";
     private static final String PKG_MAPS = "com.google.android.apps.maps";
 
     // Sentinel outputs outside 0x0E..0x46 -> 100% idempotent
@@ -136,21 +136,10 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static float sPillY = -1f;
     private static boolean sPillOnLeft = false;
 
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    // Lazily initialized after process main Looper is prepared (never in <clinit>)
+    private static volatile Handler sMainHandler;
+    private static volatile ThreadPoolExecutor sIpcExec;
     private static final AtomicReference<String> PENDING_IPC = new AtomicReference<>(null);
-    private static final ThreadPoolExecutor IPC_EXEC;
-    static {
-        IPC_EXEC = new ThreadPoolExecutor(
-                1, 1, 15L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(4),
-                r -> {
-                    Thread t = new Thread(r, "MapsOledIpc");
-                    t.setDaemon(true);
-                    return t;
-                },
-                new ThreadPoolExecutor.DiscardPolicy());
-        IPC_EXEC.allowCoreThreadTimeOut(true);
-    }
 
     private static final int[][] SHIFT_DP = {
             {0, 0}, {5, -4}, {-5, -4}, {5, 4}, {-5, 4}, {0, -6}, {0, 6}
@@ -172,7 +161,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                 }
                 updateStatusHeader((FrameLayout) ov);
             }
-            MAIN.postDelayed(this, 60_000L);
+            postMainDelayed(this, 60_000L);
         }
     };
 
@@ -193,6 +182,55 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static volatile boolean sHasPdFilters = false;
     private static final Set<ColorFilter> OUTLINED_PD_FILTERS =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+    private static Handler getMainHandler() {
+        Handler h = sMainHandler;
+        if (h != null) return h;
+        Looper mainLooper = Looper.getMainLooper();
+        if (mainLooper == null) return null;
+        synchronized (MapsOledHook.class) {
+            if (sMainHandler == null) {
+                sMainHandler = new Handler(mainLooper);
+            }
+            return sMainHandler;
+        }
+    }
+
+    private static void postMain(Runnable r) {
+        Handler h = getMainHandler();
+        if (h != null) h.post(r);
+    }
+
+    private static void postMainDelayed(Runnable r, long delayMs) {
+        Handler h = getMainHandler();
+        if (h != null) h.postDelayed(r, delayMs);
+    }
+
+    private static void removeMainCallbacks(Runnable r) {
+        Handler h = sMainHandler;
+        if (h != null) h.removeCallbacks(r);
+    }
+
+    private static ThreadPoolExecutor getIpcExecutor() {
+        ThreadPoolExecutor ex = sIpcExec;
+        if (ex != null) return ex;
+        synchronized (MapsOledHook.class) {
+            if (sIpcExec == null) {
+                ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                        1, 1, 15L, TimeUnit.SECONDS,
+                        new LinkedBlockingQueue<>(4),
+                        r -> {
+                            Thread t = new Thread(r, "MapsOledIpc");
+                            t.setDaemon(true);
+                            return t;
+                        },
+                        new ThreadPoolExecutor.DiscardPolicy());
+                pool.allowCoreThreadTimeOut(true);
+                sIpcExec = pool;
+            }
+            return sIpcExec;
+        }
+    }
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -778,7 +816,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     }
                     syncGpsState("act_start", wasEmpty);
                     WeakReference<Activity> ref = new WeakReference<>(act);
-                    MAIN.post(() -> syncOledUi(ref.get()));
+                    postMain(() -> syncOledUi(ref.get()));
                 }
             });
         } catch (Throwable ignored) {}
@@ -795,7 +833,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     sInPip = act.isInPictureInPictureMode();
                     syncGpsState("act_resume", false);
                     WeakReference<Activity> ref = new WeakReference<>(act);
-                    MAIN.post(() -> syncOledUi(ref.get()));
+                    postMain(() -> syncOledUi(ref.get()));
                 }
             });
         } catch (Throwable ignored) {}
@@ -807,7 +845,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     if (!(param.thisObject instanceof Activity)) return;
                     Activity act = (Activity) param.thisObject;
                     if (sOledNavEnabled) {
-                        MAIN.removeCallbacks(TICK_TASK);
+                        removeMainCallbacks(TICK_TASK);
                         restoreWindowState(act);
                     }
                 }
@@ -839,7 +877,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     detachOledViews(act);
                     SAVED_WIN_STATES.remove(act);
                     if (sTopActivity.get() == act) {
-                        MAIN.removeCallbacks(TICK_TASK);
+                        removeMainCallbacks(TICK_TASK);
                     }
                     if (STARTED_ACTIVITIES.isEmpty()) {
                         sInPip = false;
@@ -864,12 +902,12 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     sInPip = (Boolean) param.args[0];
                     if (sInPip) {
                         sOledNavEnabled = false;
-                        MAIN.removeCallbacks(TICK_TASK);
+                        removeMainCallbacks(TICK_TASK);
                         restoreWindowState(act);
                     }
                     syncGpsState(sInPip ? "pip_enter" : "pip_exit", false);
                     WeakReference<Activity> ref = new WeakReference<>(act);
-                    MAIN.post(() -> syncOledUi(ref.get()));
+                    postMain(() -> syncOledUi(ref.get()));
                 }
             });
         } catch (Throwable ignored) {}
@@ -1007,7 +1045,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             update.run();
         } else {
-            MAIN.post(update);
+            postMain(update);
         }
     }
 
@@ -1041,8 +1079,8 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         sLastNavSig = "";
         XposedBridge.log("[MapsOLED] Navigation ended");
         syncGpsState("nav_end", false);
-        MAIN.post(() -> {
-            MAIN.removeCallbacks(TICK_TASK);
+        postMain(() -> {
+            removeMainCallbacks(TICK_TASK);
             clearNavIconBitmap();
             Activity top = sTopActivity.get();
             if (top != null && !top.isFinishing() && !top.isDestroyed()) {
@@ -1112,7 +1150,6 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                         Drawable[] rvIcon = new Drawable[1];
                         collectRemoteViewContent(rv, entries, rvIcon);
                         if (!entries.isEmpty()) {
-                            // Promote largest visible text to primary instruction if title was empty
                             int bestIdx = 0;
                             float bestSz = -1f;
                             for (int i = 0; i < entries.size(); i++) {
@@ -1214,7 +1251,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         if (ctx == null) return;
         PENDING_IPC.set(target + " " + Process.myPid() + " " + reason + "\n");
 
-        IPC_EXEC.execute(() -> {
+        getIpcExecutor().execute(() -> {
             String payload = PENDING_IPC.getAndSet(null);
             if (payload == null) return;
             try {
@@ -1303,10 +1340,10 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                 updateStatusHeader(overlay);
                 overlay.bringToFront();
                 applyOledWindowState(act);
-                MAIN.removeCallbacks(TICK_TASK);
-                MAIN.postDelayed(TICK_TASK, 60_000L);
+                removeMainCallbacks(TICK_TASK);
+                postMainDelayed(TICK_TASK, 60_000L);
             } else {
-                MAIN.removeCallbacks(TICK_TASK);
+                removeMainCallbacks(TICK_TASK);
             }
         }
     }
@@ -1342,7 +1379,6 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         final WeakReference<Activity> actRef = new WeakReference<>(act);
         final int touchSlop = ViewConfiguration.get(act).getScaledTouchSlop();
 
-        // Tap enters OLED Nav; drag repositions vertically & snaps to left/right edge
         tv.setOnTouchListener(new View.OnTouchListener() {
             private float downRawX, downRawY, startX, startY;
             private boolean dragging;
@@ -1406,7 +1442,6 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Top-left muted clock + battery header
         TextView statusTv = new TextView(act);
         statusTv.setTag("s22_oled_status");
         statusTv.setTextColor(0xFF8E94A0);
@@ -1421,7 +1456,6 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         statusTv.setLayoutParams(sLp);
         ov.addView(statusTv);
 
-        // Top-right brightness cycle pill (DIM / MID / AUTO)
         TextView brightBtn = new TextView(act);
         brightBtn.setTag("s22_oled_bright");
         brightBtn.setText(getBrightLabel());
@@ -1448,7 +1482,6 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         });
         ov.addView(brightBtn);
 
-        // Center turn-by-turn stack (drifts gently every 60s for burn-in protection)
         LinearLayout center = new LinearLayout(act);
         center.setTag("s22_oled_center");
         center.setOrientation(LinearLayout.VERTICAL);
@@ -1489,7 +1522,6 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
 
         ov.addView(center);
 
-        // Bottom ETA pill + dim double-tap hint
         LinearLayout bottom = new LinearLayout(act);
         bottom.setOrientation(LinearLayout.VERTICAL);
         bottom.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -1534,7 +1566,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
             if (now - sLastOverlayTapMs <= 450L) {
                 sLastOverlayTapMs = 0L;
                 sOledNavEnabled = false;
-                MAIN.removeCallbacks(TICK_TASK);
+                removeMainCallbacks(TICK_TASK);
                 Activity a = actRef.get();
                 restoreWindowState(a);
                 syncOledUi(a);
@@ -1555,7 +1587,6 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         Context ctx = sAppContext;
         if (ctx != null) {
             try {
-                // Sticky intent read with null receiver: zero receiver registration or leak
                 Intent bi = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
                 if (bi != null) {
                     int lvl = bi.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
@@ -1634,4 +1665,3 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 }
-
