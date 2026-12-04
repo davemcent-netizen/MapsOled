@@ -6,9 +6,12 @@ import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
+import android.graphics.Bitmap;
 import android.graphics.BlendMode;
 import android.graphics.BlendModeColorFilter;
 import android.graphics.Canvas;
@@ -26,6 +29,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
+import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -34,10 +38,13 @@ import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -47,15 +54,21 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -65,15 +78,14 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public final class MapsOledHook implements IXposedHookLoadPackage {
 
-    private static final String VERSION  = "v1.0";
+    private static final String VERSION  = "v1.2";
     private static final String PKG_MAPS = "com.google.android.apps.maps";
 
     // Sentinel outputs outside 0x0E..0x46 -> 100% idempotent
     private static final int OLED_BLACK   = 0xFF000000;
     private static final int OLED_SURFACE = 0xFF0B0B0F;
     private static final int BORDER_COLOR = 0xFF4A4E5A;
-
-    private static final int BLACK_MAX = 0x24;
+    private static final int BLACK_MAX    = 0x24;
 
     private static final String TAG_PILL    = "s22_maps_oled_pill";
     private static final String TAG_OVERLAY = "s22_maps_oled_overlay";
@@ -86,8 +98,9 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static volatile float sBarMaxPx = 420f;
     private static volatile float sFullScreenW = 1410f;
     private static volatile float sFullScreenH = 2700f;
+    private static volatile String sLastErr;
 
-    // Lifecycle & Navigation state
+    // Lifecycle & Navigation state (WeakHashMap prevents Activity leaks)
     private static volatile Context sAppContext;
     private static volatile WeakReference<Activity> sTopActivity = new WeakReference<>(null);
     private static final Set<Activity> STARTED_ACTIVITIES =
@@ -98,27 +111,52 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static volatile boolean sNavActive = false;
     private static volatile String sLastGpsState = "";
 
-    // Power-Saving OLED Navigation Overlay state
+    // Per-Activity saved window brightness & keep-screen-on state
+    private static final class SavedWinState {
+        final float brightness;
+        final boolean hadKeepScreenOn;
+        SavedWinState(float b, boolean k) {
+            this.brightness = b;
+            this.hadKeepScreenOn = k;
+        }
+    }
+    private static final Map<Activity, SavedWinState> SAVED_WIN_STATES =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    // Power-Saving OLED Navigation Overlay state (strictly main-thread for Bitmap/UI fields)
     private static volatile boolean sOledNavEnabled = false;
     private static volatile int sBrightStep = 0; // 0=DIM (0.06), 1=MID (0.22), 2=AUTO (-1)
-    private static volatile float sSavedBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
-    private static volatile boolean sHasSavedBrightness = false;
     private static volatile String sNavTitle = "Navigating...";
     private static volatile String sNavText = "";
     private static volatile String sNavSub = "";
-    private static volatile Drawable sNavIcon = null;
-    private static volatile long sLastOverlayTapMs = 0L;
+    private static volatile String sLastNavSig = "";
+    private static Bitmap sNavIconBitmap = null; // Detached 128x128 bitmap (never retains View/Context)
+    private static long sLastOverlayTapMs = 0L;
     private static int sBurnInStep = 0;
+    private static float sPillY = -1f;
+    private static boolean sPillOnLeft = false;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final ExecutorService IPC_EXEC = Executors.newSingleThreadExecutor();
+    private static final AtomicReference<String> PENDING_IPC = new AtomicReference<>(null);
+    private static final ThreadPoolExecutor IPC_EXEC;
+    static {
+        IPC_EXEC = new ThreadPoolExecutor(
+                1, 1, 15L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(4),
+                r -> {
+                    Thread t = new Thread(r, "MapsOledIpc");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardPolicy());
+        IPC_EXEC.allowCoreThreadTimeOut(true);
+    }
 
-    // Burn-in shift pattern (in dp): gentle 60-second drift
     private static final int[][] SHIFT_DP = {
             {0, 0}, {5, -4}, {-5, -4}, {5, 4}, {-5, 4}, {0, -6}, {0, 6}
     };
 
-    private static final Runnable BURN_IN_SHIFT_TASK = new Runnable() {
+    private static final Runnable TICK_TASK = new Runnable() {
         @Override
         public void run() {
             if (!sOledNavEnabled || !sNavActive || sInPip) return;
@@ -132,6 +170,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     content.setTranslationX(dp(SHIFT_DP[sBurnInStep][0]));
                     content.setTranslationY(dp(SHIFT_DP[sBurnInStep][1]));
                 }
+                updateStatusHeader((FrameLayout) ov);
             }
             MAIN.postDelayed(this, 60_000L);
         }
@@ -151,6 +190,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static final ThreadLocal<Paint> BLACK_PAINT = ThreadLocal.withInitial(Paint::new);
     private static final ThreadLocal<RectF> TMP_RECT = ThreadLocal.withInitial(RectF::new);
 
+    private static volatile boolean sHasPdFilters = false;
     private static final Set<ColorFilter> OUTLINED_PD_FILTERS =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
@@ -193,6 +233,13 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
 
     private static int dp(float v) {
         return Math.round(v * sDensity);
+    }
+
+    private static void logOnce(String msg) {
+        if (!msg.equals(sLastErr)) {
+            sLastErr = msg;
+            XposedBridge.log("[MapsOLED] " + msg);
+        }
     }
 
     private static void refreshNightMode(Configuration cfg) {
@@ -281,7 +328,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
             int cfc = ((BlendModeColorFilter) cf).getColor();
             return (cfc & 0x00FFFFFF) == (OLED_SURFACE & 0x00FFFFFF) && ((cfc >>> 24) & 0xFF) >= 0xD0;
         }
-        return (cf instanceof PorterDuffColorFilter) && OUTLINED_PD_FILTERS.contains(cf);
+        return sHasPdFilters && (cf instanceof PorterDuffColorFilter) && OUTLINED_PD_FILTERS.contains(cf);
     }
 
     private static boolean isValidBorderBounds(float w, float h) {
@@ -393,6 +440,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                             && ((c >>> 24) & 0xFF) >= 0xD0
                             && param.thisObject instanceof ColorFilter) {
                         OUTLINED_PD_FILTERS.add((ColorFilter) param.thisObject);
+                        sHasPdFilters = true;
                     }
                 }
             });
@@ -488,11 +536,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     Paint p = (Paint) param.args[paintIdx];
                     if (shouldOutlineFill(p) && isFullWidthBarOrCanvas(w, h)) {
                         IN_HOOK.set(Boolean.TRUE);
-                        try {
-                            param.args[paintIdx] = getBlackPaint(p);
-                        } finally {
-                            IN_HOOK.set(Boolean.FALSE);
-                        }
+                        try { param.args[paintIdx] = getBlackPaint(p); } finally { IN_HOOK.set(Boolean.FALSE); }
                     }
                 }
 
@@ -553,11 +597,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     ((Path) param.args[0]).computeBounds(bounds, true);
                     if (isFullWidthBarOrCanvas(bounds.width(), bounds.height())) {
                         IN_HOOK.set(Boolean.TRUE);
-                        try {
-                            param.args[1] = getBlackPaint(p);
-                        } finally {
-                            IN_HOOK.set(Boolean.FALSE);
-                        }
+                        try { param.args[1] = getBlackPaint(p); } finally { IN_HOOK.set(Boolean.FALSE); }
                     }
                 }
 
@@ -706,7 +746,6 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
             });
         } catch (Throwable ignored) {}
 
-        // Force UI_MODE_NIGHT_YES on NavigationActivity so nav chrome & Compose stay dark in daytime
         try {
             XposedHelpers.findAndHookMethod(Activity.class, "onCreate", Bundle.class, new XC_MethodHook() {
                 @Override
@@ -729,6 +768,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     if (!(param.thisObject instanceof Activity)) return;
                     Activity act = (Activity) param.thisObject;
                     if (sAppContext == null) sAppContext = act.getApplicationContext();
+                    boolean wasEmpty = STARTED_ACTIVITIES.isEmpty();
                     STARTED_ACTIVITIES.add(act);
                     sTopActivity = new WeakReference<>(act);
                     sInPip = act.isInPictureInPictureMode();
@@ -736,8 +776,9 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                         sNavActive = true;
                         forceNightConfig(act);
                     }
-                    syncGpsState("act_start");
-                    MAIN.post(() -> syncOledUi(act));
+                    syncGpsState("act_start", wasEmpty);
+                    WeakReference<Activity> ref = new WeakReference<>(act);
+                    MAIN.post(() -> syncOledUi(ref.get()));
                 }
             });
         } catch (Throwable ignored) {}
@@ -752,8 +793,9 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     STARTED_ACTIVITIES.add(act);
                     sTopActivity = new WeakReference<>(act);
                     sInPip = act.isInPictureInPictureMode();
-                    syncGpsState("act_resume");
-                    MAIN.post(() -> syncOledUi(act));
+                    syncGpsState("act_resume", false);
+                    WeakReference<Activity> ref = new WeakReference<>(act);
+                    MAIN.post(() -> syncOledUi(ref.get()));
                 }
             });
         } catch (Throwable ignored) {}
@@ -765,7 +807,8 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     if (!(param.thisObject instanceof Activity)) return;
                     Activity act = (Activity) param.thisObject;
                     if (sOledNavEnabled) {
-                        restoreBrightness(act);
+                        MAIN.removeCallbacks(TICK_TASK);
+                        restoreWindowState(act);
                     }
                 }
             });
@@ -778,12 +821,10 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     if (!(param.thisObject instanceof Activity)) return;
                     Activity act = (Activity) param.thisObject;
                     STARTED_ACTIVITIES.remove(act);
-                    if (act.isInPictureInPictureMode()) {
-                        sInPip = true;
-                    } else if (sTopActivity.get() == act) {
+                    if (STARTED_ACTIVITIES.isEmpty()) {
                         sInPip = false;
                     }
-                    syncGpsState("act_stop");
+                    syncGpsState("act_stop", false);
                 }
             });
         } catch (Throwable ignored) {}
@@ -795,14 +836,20 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     if (!(param.thisObject instanceof Activity)) return;
                     Activity act = (Activity) param.thisObject;
                     STARTED_ACTIVITIES.remove(act);
+                    detachOledViews(act);
+                    SAVED_WIN_STATES.remove(act);
+                    if (sTopActivity.get() == act) {
+                        MAIN.removeCallbacks(TICK_TASK);
+                    }
+                    if (STARTED_ACTIVITIES.isEmpty()) {
+                        sInPip = false;
+                    }
                     if (isNavActivity(act) && ACTIVE_NAV_NOTIFS.isEmpty()) {
                         sNavActive = false;
                         sOledNavEnabled = false;
+                        clearNavIconBitmap();
                     }
-                    if (sTopActivity.get() == act) {
-                        sInPip = false;
-                    }
-                    syncGpsState("act_destroy");
+                    syncGpsState("act_destroy", false);
                 }
             });
         } catch (Throwable ignored) {}
@@ -817,15 +864,16 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     sInPip = (Boolean) param.args[0];
                     if (sInPip) {
                         sOledNavEnabled = false;
-                        restoreBrightness(act);
+                        MAIN.removeCallbacks(TICK_TASK);
+                        restoreWindowState(act);
                     }
-                    syncGpsState(sInPip ? "pip_enter" : "pip_exit");
-                    MAIN.post(() -> syncOledUi(act));
+                    syncGpsState(sInPip ? "pip_enter" : "pip_exit", false);
+                    WeakReference<Activity> ref = new WeakReference<>(act);
+                    MAIN.post(() -> syncOledUi(ref.get()));
                 }
             });
         } catch (Throwable ignored) {}
 
-        // Capture active navigation via Foreground Service & NotificationManager
         try {
             XposedHelpers.findAndHookMethod(Service.class, "onCreate", new XC_MethodHook() {
                 @Override
@@ -920,8 +968,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         try {
             Resources res = act.getResources();
             Configuration cfg = new Configuration(res.getConfiguration());
-            int cur = cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK;
-            if (cur != Configuration.UI_MODE_NIGHT_YES) {
+            if ((cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES) {
                 cfg.uiMode = (cfg.uiMode & ~Configuration.UI_MODE_NIGHT_MASK) | Configuration.UI_MODE_NIGHT_YES;
                 res.updateConfiguration(cfg, res.getDisplayMetrics());
             }
@@ -933,8 +980,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         String ch = n.getChannelId();
         if (ch != null) {
             if ("1_foreground_1".equals(ch) || "1_2".equals(ch)) return true;
-            String lc = ch.toLowerCase(Locale.US);
-            if (lc.contains("nav")) return true;
+            if (ch.toLowerCase(Locale.US).contains("nav")) return true;
         }
         return Notification.CATEGORY_NAVIGATION.equals(n.category);
     }
@@ -946,16 +992,22 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         ACTIVE_NAV_NOTIFS.add(key);
         sNavActive = true;
 
-        extractNavMetadata(n);
-
         if (!wasActive) {
             XposedBridge.log("[MapsOLED] Navigation started (channel=" + n.getChannelId() + ", id=" + id + ")");
-            syncGpsState("nav_start");
+            syncGpsState("nav_start", true);
         }
 
-        Activity top = sTopActivity.get();
-        if (top != null && !top.isFinishing() && !top.isDestroyed()) {
-            MAIN.post(() -> syncOledUi(top));
+        Runnable update = () -> {
+            boolean changed = extractNavMetadataOnMain(n);
+            Activity top = sTopActivity.get();
+            if (top != null && !top.isFinishing() && !top.isDestroyed() && (changed || !wasActive)) {
+                syncOledUi(top);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            update.run();
+        } else {
+            MAIN.post(update);
         }
     }
 
@@ -970,7 +1022,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static void clearNavNotifsWithPrefix(String prefix) {
         boolean changed = false;
         synchronized (ACTIVE_NAV_NOTIFS) {
-            java.util.Iterator<String> it = ACTIVE_NAV_NOTIFS.iterator();
+            Iterator<String> it = ACTIVE_NAV_NOTIFS.iterator();
             while (it.hasNext()) {
                 if (it.next().startsWith(prefix)) {
                     it.remove();
@@ -986,30 +1038,54 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static void onNavEnded() {
         sNavActive = false;
         sOledNavEnabled = false;
+        sLastNavSig = "";
         XposedBridge.log("[MapsOLED] Navigation ended");
-        syncGpsState("nav_end");
-        Activity top = sTopActivity.get();
-        if (top != null && !top.isFinishing() && !top.isDestroyed()) {
-            MAIN.post(() -> {
-                restoreBrightness(top);
+        syncGpsState("nav_end", false);
+        MAIN.post(() -> {
+            MAIN.removeCallbacks(TICK_TASK);
+            clearNavIconBitmap();
+            Activity top = sTopActivity.get();
+            if (top != null && !top.isFinishing() && !top.isDestroyed()) {
+                restoreWindowState(top);
                 syncOledUi(top);
-            });
+            }
+        });
+    }
+
+    private static void clearNavIconBitmap() {
+        Bitmap b = sNavIconBitmap;
+        sNavIconBitmap = null;
+        if (b != null && !b.isRecycled()) {
+            b.recycle();
         }
     }
 
-    private static void extractNavMetadata(Notification n) {
-        if (n == null) return;
+    private static Bitmap rasterizeDetachedIcon(Drawable d) {
+        if (d == null) return null;
+        try {
+            int size = 128;
+            Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            Drawable copy = (d.getConstantState() != null) ? d.getConstantState().newDrawable().mutate() : d;
+            copy.setCallback(null);
+            copy.setBounds(0, 0, size, size);
+            copy.setTint(0xFFE8EAED);
+            copy.draw(c);
+            return bmp;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean extractNavMetadataOnMain(Notification n) {
+        if (n == null) return false;
         try {
             Bundle ex = n.extras;
             String title = csToStr(ex != null ? ex.getCharSequence(Notification.EXTRA_TITLE) : null);
             String text  = csToStr(ex != null ? ex.getCharSequence(Notification.EXTRA_TEXT) : null);
             String sub   = csToStr(ex != null ? ex.getCharSequence(Notification.EXTRA_SUB_TEXT) : null);
-            if (text.isEmpty() && ex != null) {
-                text = csToStr(ex.getCharSequence(Notification.EXTRA_BIG_TEXT));
-            }
-            if (sub.isEmpty() && ex != null) {
-                sub = csToStr(ex.getCharSequence(Notification.EXTRA_INFO_TEXT));
-            }
+            if (text.isEmpty() && ex != null) text = csToStr(ex.getCharSequence(Notification.EXTRA_BIG_TEXT));
+            if (sub.isEmpty() && ex != null) sub = csToStr(ex.getCharSequence(Notification.EXTRA_INFO_TEXT));
 
             Drawable iconDr = null;
             Context ctx = sAppContext;
@@ -1026,39 +1102,89 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                 }
             }
 
-            // Fallback: extract text & maneuver icon from custom RemoteViews if standard extras are blank
-            if (title.isEmpty() && n.contentView != null && ctx != null) {
-                try {
-                    FrameLayout dummy = new FrameLayout(ctx);
-                    View rv = n.contentView.apply(ctx, dummy);
-                    List<String> texts = new ArrayList<>(4);
-                    Drawable[] rvIcon = new Drawable[1];
-                    collectRemoteViewContent(rv, texts, rvIcon);
-                    if (texts.size() >= 1) title = texts.get(0);
-                    if (texts.size() >= 2 && text.isEmpty()) text = texts.get(1);
-                    if (texts.size() >= 3 && sub.isEmpty()) sub = texts.get(2);
-                    if (iconDr == null && rvIcon[0] != null) iconDr = rvIcon[0];
-                } catch (Throwable ignored) {}
+            if ((title.isEmpty() || text.isEmpty() || iconDr == null) && ctx != null) {
+                android.widget.RemoteViews rvs = (n.bigContentView != null) ? n.bigContentView : n.contentView;
+                if (rvs != null) {
+                    try {
+                        FrameLayout dummy = new FrameLayout(ctx);
+                        View rv = rvs.apply(ctx, dummy);
+                        List<TextEntry> entries = new ArrayList<>(6);
+                        Drawable[] rvIcon = new Drawable[1];
+                        collectRemoteViewContent(rv, entries, rvIcon);
+                        if (!entries.isEmpty()) {
+                            // Promote largest visible text to primary instruction if title was empty
+                            int bestIdx = 0;
+                            float bestSz = -1f;
+                            for (int i = 0; i < entries.size(); i++) {
+                                if (entries.get(i).sizePx > bestSz) {
+                                    bestSz = entries.get(i).sizePx;
+                                    bestIdx = i;
+                                }
+                            }
+                            if (title.isEmpty()) {
+                                title = entries.remove(bestIdx).text;
+                            }
+                            for (TextEntry te : entries) {
+                                if (te.text.equals(title)) continue;
+                                if (text.isEmpty()) text = te.text;
+                                else if (sub.isEmpty() && !te.text.equals(text)) sub = te.text;
+                            }
+                        }
+                        if (iconDr == null && rvIcon[0] != null) iconDr = rvIcon[0];
+                    } catch (Throwable ignored) {}
+                }
             }
 
             if (title.isEmpty() && n.tickerText != null) {
                 title = n.tickerText.toString().trim();
             }
 
+            String sig = title + "|" + text + "|" + sub;
+            boolean changed = !sig.equals(sLastNavSig) || (iconDr != null && sNavIconBitmap == null);
+            sLastNavSig = sig;
             if (!title.isEmpty()) sNavTitle = title;
             sNavText = text;
             sNavSub = sub;
-            if (iconDr != null) sNavIcon = iconDr;
-        } catch (Throwable ignored) {}
+            if (iconDr != null && (changed || sNavIconBitmap == null)) {
+                Bitmap nextBmp = rasterizeDetachedIcon(iconDr);
+                if (nextBmp != null) {
+                    clearNavIconBitmap();
+                    sNavIconBitmap = nextBmp;
+                }
+            }
+            return changed;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
-    private static void collectRemoteViewContent(View v, List<String> texts, Drawable[] iconOut) {
-        if (v == null) return;
+    private static final class TextEntry {
+        final String text;
+        final float sizePx;
+        TextEntry(String t, float s) {
+            this.text = t;
+            this.sizePx = s;
+        }
+    }
+
+    private static boolean isActionNoise(String s) {
+        String lc = s.toLowerCase(Locale.US);
+        return lc.equals("exit navigation") || lc.equals("exit") || lc.equals("mute")
+                || lc.equals("unmute") || lc.equals("re-center") || lc.equals("recenter")
+                || lc.equals("maps") || lc.equals("google maps");
+    }
+
+    private static void collectRemoteViewContent(View v, List<TextEntry> out, Drawable[] iconOut) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        if (v instanceof Button) return;
         if (v instanceof TextView) {
-            CharSequence cs = ((TextView) v).getText();
+            TextView tv = (TextView) v;
+            CharSequence cs = tv.getText();
             if (cs != null) {
                 String s = cs.toString().trim();
-                if (!s.isEmpty() && texts.size() < 4) texts.add(s);
+                if (!s.isEmpty() && !isActionNoise(s) && out.size() < 6) {
+                    out.add(new TextEntry(s, tv.getTextSize()));
+                }
             }
         } else if (v instanceof ImageView && iconOut[0] == null) {
             Drawable d = ((ImageView) v).getDrawable();
@@ -1067,7 +1193,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
             ViewGroup vg = (ViewGroup) v;
             int n = vg.getChildCount();
             for (int i = 0; i < n; i++) {
-                collectRemoteViewContent(vg.getChildAt(i), texts, iconOut);
+                collectRemoteViewContent(vg.getChildAt(i), out, iconOut);
             }
         }
     }
@@ -1076,39 +1202,72 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         return (cs == null) ? "" : cs.toString().trim();
     }
 
-    // --- IPC State Writer for Root inotifyd GPS Helper ---
+    // --- Coalesced Atomic IPC State Writer for Root inotifyd GPS Helper ---
 
-    private static void syncGpsState(String reason) {
-        boolean wantOn = !STARTED_ACTIVITIES.isEmpty() || sInPip || sNavActive;
+    private static void syncGpsState(String reason, boolean forceWrite) {
+        boolean wantOn = !STARTED_ACTIVITIES.isEmpty() || sNavActive;
         String target = wantOn ? "ON" : "OFF";
-        if (target.equals(sLastGpsState)) return;
+        if (!forceWrite && target.equals(sLastGpsState)) return;
         sLastGpsState = target;
 
         Context ctx = sAppContext;
         if (ctx == null) return;
-        final String payload = target + " " + Process.myPid() + " " + reason + "\n";
+        PENDING_IPC.set(target + " " + Process.myPid() + " " + reason + "\n");
 
         IPC_EXEC.execute(() -> {
+            String payload = PENDING_IPC.getAndSet(null);
+            if (payload == null) return;
             try {
                 File dir = new File(ctx.getFilesDir(), "maps_oled_ipc");
                 if (!dir.exists()) dir.mkdirs();
-                File f = new File(dir, "gps.state");
-                try (FileOutputStream fos = new FileOutputStream(f, false)) {
+                File tmp = new File(dir, "gps.state.tmp");
+                File dst = new File(dir, "gps.state");
+                try (FileOutputStream fos = new FileOutputStream(tmp, false)) {
                     fos.write(payload.getBytes(StandardCharsets.UTF_8));
                     fos.flush();
                 }
+                if (!tmp.renameTo(dst)) {
+                    try (FileOutputStream fos = new FileOutputStream(dst, false)) {
+                        fos.write(payload.getBytes(StandardCharsets.UTF_8));
+                        fos.flush();
+                    }
+                    tmp.delete();
+                }
             } catch (Throwable t) {
-                XposedBridge.log("[MapsOLED] IPC write err: " + t);
+                logOnce("IPC write err: " + t);
             }
         });
     }
 
-    // --- Power-Saving Monochrome OLED Navigation Overlay (Option 3A) ---
+    // --- Power-Saving Monochrome OLED Navigation Overlay ---
 
     private static View findTaggedView(Activity act, String tag) {
         if (act == null || act.getWindow() == null) return null;
         View decor = act.getWindow().getDecorView();
         return (decor != null) ? decor.findViewWithTag(tag) : null;
+    }
+
+    private static void detachOledViews(Activity act) {
+        if (act == null || act.getWindow() == null) return;
+        View decor = act.getWindow().getDecorView();
+        if (!(decor instanceof ViewGroup)) return;
+        ViewGroup root = (ViewGroup) decor;
+
+        View pill = root.findViewWithTag(TAG_PILL);
+        if (pill != null) {
+            pill.setOnTouchListener(null);
+            pill.setOnClickListener(null);
+            root.removeView(pill);
+        }
+        View ov = root.findViewWithTag(TAG_OVERLAY);
+        if (ov != null) {
+            ImageView iv = ov.findViewWithTag("s22_oled_icon");
+            if (iv != null) iv.setImageDrawable(null);
+            View bBtn = ov.findViewWithTag("s22_oled_bright");
+            if (bBtn != null) bBtn.setOnClickListener(null);
+            ov.setOnClickListener(null);
+            root.removeView(ov);
+        }
     }
 
     private static void syncOledUi(Activity act) {
@@ -1141,12 +1300,13 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
             overlay.setVisibility(showOverlay ? View.VISIBLE : View.GONE);
             if (showOverlay) {
                 updateOverlayContent(overlay);
+                updateStatusHeader(overlay);
                 overlay.bringToFront();
-                applyOledBrightness(act);
-                MAIN.removeCallbacks(BURN_IN_SHIFT_TASK);
-                MAIN.postDelayed(BURN_IN_SHIFT_TASK, 60_000L);
+                applyOledWindowState(act);
+                MAIN.removeCallbacks(TICK_TASK);
+                MAIN.postDelayed(TICK_TASK, 60_000L);
             } else {
-                MAIN.removeCallbacks(BURN_IN_SHIFT_TASK);
+                MAIN.removeCallbacks(TICK_TASK);
             }
         }
     }
@@ -1167,22 +1327,75 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         bg.setStroke(Math.max(2, Math.round(sStrokePx)), BORDER_COLOR);
         tv.setBackground(bg);
 
+        int gravity = (sPillOnLeft ? Gravity.START : Gravity.END)
+                | (sPillY >= 0f ? Gravity.TOP : Gravity.CENTER_VERTICAL);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.END | Gravity.CENTER_VERTICAL);
-        lp.rightMargin = dp(10);
+                gravity);
+        if (sPillOnLeft) lp.leftMargin = dp(10);
+        else lp.rightMargin = dp(10);
+        if (sPillY >= 0f) lp.topMargin = Math.round(sPillY);
         tv.setLayoutParams(lp);
         tv.setElevation(dp(12));
 
-        tv.setOnClickListener(v -> {
-            sOledNavEnabled = true;
-            syncOledUi(act);
+        final WeakReference<Activity> actRef = new WeakReference<>(act);
+        final int touchSlop = ViewConfiguration.get(act).getScaledTouchSlop();
+
+        // Tap enters OLED Nav; drag repositions vertically & snaps to left/right edge
+        tv.setOnTouchListener(new View.OnTouchListener() {
+            private float downRawX, downRawY, startX, startY;
+            private boolean dragging;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                View parent = (View) v.getParent();
+                if (parent == null) return false;
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawX = ev.getRawX();
+                        downRawY = ev.getRawY();
+                        startX = v.getX();
+                        startY = v.getY();
+                        dragging = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = ev.getRawX() - downRawX;
+                        float dy = ev.getRawY() - downRawY;
+                        if (!dragging && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
+                            dragging = true;
+                        }
+                        if (dragging) {
+                            float nx = Math.max(dp(6), Math.min(parent.getWidth() - v.getWidth() - dp(6), startX + dx));
+                            float ny = Math.max(dp(90), Math.min(parent.getHeight() - v.getHeight() - dp(120), startY + dy));
+                            v.setX(nx);
+                            v.setY(ny);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!dragging) {
+                            sOledNavEnabled = true;
+                            syncOledUi(actRef.get());
+                        } else {
+                            float centerX = v.getX() + v.getWidth() * 0.5f;
+                            sPillOnLeft = centerX < (parent.getWidth() * 0.5f);
+                            sPillY = v.getY();
+                            float snapX = sPillOnLeft ? dp(10) : (parent.getWidth() - v.getWidth() - dp(10));
+                            v.animate().x(snapX).setDuration(140L).start();
+                        }
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        return true;
+                }
+                return false;
+            }
         });
         return tv;
     }
 
     private static FrameLayout buildOledOverlay(Activity act) {
+        final WeakReference<Activity> actRef = new WeakReference<>(act);
+
         FrameLayout ov = new FrameLayout(act);
         ov.setTag(TAG_OVERLAY);
         ov.setBackgroundColor(OLED_BLACK);
@@ -1192,6 +1405,21 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         ov.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Top-left muted clock + battery header
+        TextView statusTv = new TextView(act);
+        statusTv.setTag("s22_oled_status");
+        statusTv.setTextColor(0xFF8E94A0);
+        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        statusTv.setTypeface(Typeface.DEFAULT_BOLD);
+        FrameLayout.LayoutParams sLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        sLp.topMargin = dp(58);
+        sLp.leftMargin = dp(20);
+        statusTv.setLayoutParams(sLp);
+        ov.addView(statusTv);
 
         // Top-right brightness cycle pill (DIM / MID / AUTO)
         TextView brightBtn = new TextView(act);
@@ -1216,7 +1444,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         brightBtn.setOnClickListener(v -> {
             sBrightStep = (sBrightStep + 1) % 3;
             brightBtn.setText(getBrightLabel());
-            applyOledBrightness(act);
+            applyOledWindowState(actRef.get());
         });
         ov.addView(brightBtn);
 
@@ -1226,11 +1454,10 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         center.setOrientation(LinearLayout.VERTICAL);
         center.setGravity(Gravity.CENTER_HORIZONTAL);
         center.setPadding(dp(28), 0, dp(28), 0);
-        FrameLayout.LayoutParams cLp = new FrameLayout.LayoutParams(
+        center.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER);
-        center.setLayoutParams(cLp);
+                Gravity.CENTER));
 
         ImageView icon = new ImageView(act);
         icon.setTag("s22_oled_icon");
@@ -1262,7 +1489,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
 
         ov.addView(center);
 
-        // Bottom ETA pill + double-tap hint
+        // Bottom ETA pill + dim double-tap hint
         LinearLayout bottom = new LinearLayout(act);
         bottom.setOrientation(LinearLayout.VERTICAL);
         bottom.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -1288,8 +1515,9 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         bottom.addView(eta);
 
         TextView hint = new TextView(act);
+        hint.setTag("s22_oled_hint");
         hint.setText("Double-tap anywhere to exit OLED Nav");
-        hint.setTextColor(0xFF6E7380);
+        hint.setTextColor(0xFF4A4E5A);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         hint.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
@@ -1301,19 +1529,44 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
 
         ov.addView(bottom);
 
-        // Double-tap anywhere to exit OLED Nav
         ov.setOnClickListener(v -> {
             long now = SystemClock.uptimeMillis();
             if (now - sLastOverlayTapMs <= 450L) {
                 sLastOverlayTapMs = 0L;
                 sOledNavEnabled = false;
-                restoreBrightness(act);
-                syncOledUi(act);
+                MAIN.removeCallbacks(TICK_TASK);
+                Activity a = actRef.get();
+                restoreWindowState(a);
+                syncOledUi(a);
             } else {
                 sLastOverlayTapMs = now;
+                hint.setTextColor(0xFFA8B0BC);
+                hint.postDelayed(() -> hint.setTextColor(0xFF4A4E5A), 600L);
             }
         });
         return ov;
+    }
+
+    private static void updateStatusHeader(FrameLayout ov) {
+        TextView tv = ov.findViewWithTag("s22_oled_status");
+        if (tv == null) return;
+        String timeStr = new SimpleDateFormat("HH:mm", Locale.getDefault()).format(new Date());
+        String batStr = "";
+        Context ctx = sAppContext;
+        if (ctx != null) {
+            try {
+                // Sticky intent read with null receiver: zero receiver registration or leak
+                Intent bi = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (bi != null) {
+                    int lvl = bi.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                    int scale = bi.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                    if (lvl >= 0 && scale > 0) {
+                        batStr = "  •  " + Math.round((lvl * 100f) / scale) + "%";
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        tv.setText(timeStr + batStr);
     }
 
     private static void updateOverlayContent(FrameLayout ov) {
@@ -1322,9 +1575,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         TextView detail = ov.findViewWithTag("s22_oled_detail");
         TextView eta = ov.findViewWithTag("s22_oled_eta");
 
-        if (title != null) {
-            title.setText(sNavTitle.isEmpty() ? "Navigating..." : sNavTitle);
-        }
+        if (title != null) title.setText(sNavTitle.isEmpty() ? "Navigating..." : sNavTitle);
         if (detail != null) {
             detail.setText(sNavText);
             detail.setVisibility(sNavText.isEmpty() ? View.GONE : View.VISIBLE);
@@ -1334,13 +1585,12 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
             eta.setVisibility(sNavSub.isEmpty() ? View.GONE : View.VISIBLE);
         }
         if (icon != null) {
-            Drawable d = sNavIcon;
-            if (d != null) {
-                Drawable copy = (d.getConstantState() != null) ? d.getConstantState().newDrawable().mutate() : d;
-                copy.setTint(0xFFE8EAED);
-                icon.setImageDrawable(copy);
+            Bitmap bmp = sNavIconBitmap;
+            if (bmp != null && !bmp.isRecycled()) {
+                icon.setImageBitmap(bmp);
                 icon.setVisibility(View.VISIBLE);
             } else {
+                icon.setImageDrawable(null);
                 icon.setVisibility(View.GONE);
             }
         }
@@ -1352,14 +1602,14 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         return "AUTO";
     }
 
-    private static void applyOledBrightness(Activity act) {
+    private static void applyOledWindowState(Activity act) {
         if (act == null || act.getWindow() == null) return;
         try {
             Window w = act.getWindow();
             WindowManager.LayoutParams lp = w.getAttributes();
-            if (!sHasSavedBrightness) {
-                sSavedBrightness = lp.screenBrightness;
-                sHasSavedBrightness = true;
+            if (!SAVED_WIN_STATES.containsKey(act)) {
+                boolean hadKeep = (lp.flags & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0;
+                SAVED_WIN_STATES.put(act, new SavedWinState(lp.screenBrightness, hadKeep));
             }
             if (sBrightStep == 0) lp.screenBrightness = 0.06f;
             else if (sBrightStep == 1) lp.screenBrightness = 0.22f;
@@ -1369,14 +1619,19 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
-    private static void restoreBrightness(Activity act) {
-        if (act == null || act.getWindow() == null || !sHasSavedBrightness) return;
+    private static void restoreWindowState(Activity act) {
+        if (act == null || act.getWindow() == null) return;
+        SavedWinState saved = SAVED_WIN_STATES.remove(act);
+        if (saved == null) return;
         try {
             Window w = act.getWindow();
             WindowManager.LayoutParams lp = w.getAttributes();
-            lp.screenBrightness = sSavedBrightness;
+            lp.screenBrightness = saved.brightness;
             w.setAttributes(lp);
-            sHasSavedBrightness = false;
+            if (!saved.hadKeepScreenOn) {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
         } catch (Throwable ignored) {}
     }
 }
+
