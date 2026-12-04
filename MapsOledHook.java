@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationManager;
+import android.app.PictureInPictureParams;
 import android.app.Service;
 import android.content.Intent;
 import android.content.res.Configuration;
@@ -27,6 +28,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -56,7 +58,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public final class MapsOledHook implements IXposedHookLoadPackage {
 
-    private static final String VERSION        = "v2.0";
+    private static final String VERSION        = "v2.1";
     private static final String PKG_MAPS       = "com.google.android.apps.maps";
     private static final String MIN_MODE_CLASS = "com.google.android.apps.gmm.features.minmode.MinModeActivity";
 
@@ -79,17 +81,22 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static volatile float sFullScreenH = 2700f;
     private static volatile String sLastErr;
 
-    // Navigation & UI state (zero strong Activity/Context refs)
+    // Navigation & PiP suppression state (zero strong Activity/Context refs)
     private static volatile WeakReference<Activity> sTopActivity = new WeakReference<>(null);
     private static final Set<String> ACTIVE_NAV_NOTIFS =
             Collections.synchronizedSet(new HashSet<>());
     private static volatile boolean sInPip = false;
     private static volatile boolean sNavActive = false;
+    private static volatile long sSuppressPipUntilMs = 0L;
 
-    // MinMode brightness & pill position state
+    private static final Map<Activity, PictureInPictureParams> SAVED_PIP_PARAMS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static volatile PictureInPictureParams sNoAutoPipParams;
+
+    // MinMode brightness & pill position state (default left-center, clear of compass FAB)
     private static volatile int sBrightStep = 0; // 0=DIM (0.08), 1=MID (0.22), 2=AUTO (system)
     private static float sPillY = -1f;
-    private static boolean sPillOnLeft = false;
+    private static boolean sPillOnLeft = true;
 
     private static final class SavedWinState {
         final float brightness;
@@ -107,6 +114,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
 
     // Zero-allocation per-thread scratch objects
     private static final ThreadLocal<Boolean> IN_HOOK = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Boolean> IN_PIP_SET = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final ThreadLocal<Paint> BORDER_PAINT = ThreadLocal.withInitial(() -> {
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         p.setStyle(Paint.Style.STROKE);
@@ -139,6 +147,23 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
     private static void postMain(Runnable r) {
         Handler h = getMainHandler();
         if (h != null) h.post(r);
+    }
+
+    private static PictureInPictureParams getNoAutoPipParams() {
+        PictureInPictureParams p = sNoAutoPipParams;
+        if (p != null) return p;
+        try {
+            p = new PictureInPictureParams.Builder()
+                    .setAutoEnterEnabled(false)
+                    .build();
+            sNoAutoPipParams = p;
+        } catch (Throwable ignored) {}
+        return p;
+    }
+
+    private static boolean isSuppressingPip() {
+        long until = sSuppressPipUntilMs;
+        return until != 0L && SystemClock.uptimeMillis() < until;
     }
 
     @Override
@@ -664,7 +689,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         try { XposedHelpers.findAndHookMethod(TypedArray.class, "getColor", int.class, int.class, remapResColor); } catch (Throwable ignored) {}
     }
 
-    // --- Navigation Detection & Native MinModeActivity Controls ---
+    // --- Navigation Detection, PiP Suppression & Native MinModeActivity Controls ---
 
     private static void hookNavigationAndMinMode() {
         try {
@@ -701,6 +726,10 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     refreshNightMode(act.getResources().getConfiguration());
                     sTopActivity = new WeakReference<>(act);
                     sInPip = act.isInPictureInPictureMode();
+                    if (!isMinModeActivity(act)) {
+                        sSuppressPipUntilMs = 0L;
+                        restorePipParams(act);
+                    }
                     if (isNavActivity(act)) {
                         sNavActive = true;
                         forceNightConfig(act);
@@ -732,8 +761,52 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
                     Activity act = (Activity) param.thisObject;
                     detachOledViews(act);
                     SAVED_WIN_STATES.remove(act);
+                    SAVED_PIP_PARAMS.remove(act);
                     if (isNavActivity(act) && ACTIVE_NAV_NOTIFS.isEmpty()) {
                         sNavActive = false;
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        // Suppress automatic & manual PiP only during the MinModeActivity launch transition
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "setPictureInPictureParams", PictureInPictureParams.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (Boolean.TRUE.equals(IN_PIP_SET.get())) return;
+                    if (!(param.thisObject instanceof Activity)) return;
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof PictureInPictureParams) {
+                        SAVED_PIP_PARAMS.put((Activity) param.thisObject, (PictureInPictureParams) param.args[0]);
+                        if (isSuppressingPip()) {
+                            PictureInPictureParams noAuto = getNoAutoPipParams();
+                            if (noAuto != null) param.args[0] = noAuto;
+                        }
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedBridge.hookAllMethods(Activity.class, "enterPictureInPictureMode", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!isSuppressingPip()) return;
+                    if (param.args != null && param.args.length == 1) {
+                        param.setResult(Boolean.FALSE);
+                    } else {
+                        param.setResult(null);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onUserLeaveHint", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (isSuppressingPip()) {
+                        param.setResult(null);
                     }
                 }
             });
@@ -850,6 +923,32 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
+    private static void applyNoAutoPip(Activity act) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        PictureInPictureParams noAuto = getNoAutoPipParams();
+        if (noAuto == null) return;
+        IN_PIP_SET.set(Boolean.TRUE);
+        try {
+            act.setPictureInPictureParams(noAuto);
+        } catch (Throwable ignored) {
+        } finally {
+            IN_PIP_SET.set(Boolean.FALSE);
+        }
+    }
+
+    private static void restorePipParams(Activity act) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        PictureInPictureParams saved = SAVED_PIP_PARAMS.get(act);
+        if (saved == null) return;
+        IN_PIP_SET.set(Boolean.TRUE);
+        try {
+            act.setPictureInPictureParams(saved);
+        } catch (Throwable ignored) {
+        } finally {
+            IN_PIP_SET.set(Boolean.FALSE);
+        }
+    }
+
     private static boolean isNavigationNotification(Notification n) {
         if (n == null) return false;
         String ch = n.getChannelId();
@@ -865,7 +964,7 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         String key = (tag != null ? tag : "") + ":" + id;
         boolean wasActive = sNavActive;
         boolean added = ACTIVE_NAV_NOTIFS.add(key);
-        if (wasActive && !added) return; // Fast-path: zero work on 1-second nav ticks
+        if (wasActive && !added) return;
 
         sNavActive = true;
         if (!wasActive) {
@@ -906,12 +1005,16 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
 
     private static void launchMinMode(Activity act) {
         if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        sSuppressPipUntilMs = SystemClock.uptimeMillis() + 3000L;
+        applyNoAutoPip(act);
         try {
             Intent intent = new Intent();
             intent.setClassName(PKG_MAPS, MIN_MODE_CLASS);
             intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
             act.startActivity(intent);
         } catch (Throwable t) {
+            sSuppressPipUntilMs = 0L;
+            restorePipParams(act);
             logOnce("MinMode launch err: " + t);
         }
     }
@@ -1127,3 +1230,4 @@ public final class MapsOledHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 }
+
